@@ -1,0 +1,180 @@
+# StayHail production stack for a single Ubuntu VPS (Contabo).
+#   cd /opt/stayhail/app/deploy && docker compose up -d --build
+# Only Caddy publishes ports (80/443). PostgreSQL and the API are reachable
+# solely on the internal Docker network.
+
+name: stayhail
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?set in deploy/.env}
+      POSTGRES_DB: postgres
+      DB_NAME: ${DB_NAME:-stayhail}
+      DB_OWNER_PASSWORD: ${DB_OWNER_PASSWORD:?set in deploy/.env}
+      DB_APP_PASSWORD: ${DB_APP_PASSWORD:?set in deploy/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    networks: [internal]
+    healthcheck:
+      # TCP, not the Unix socket: during first-start initialisation the image runs a temporary
+      # socket-only server, and a socket check would let `migrate` start before the real server is up.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d ${DB_NAME:-stayhail}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    stop_grace_period: 30s   # let PostgreSQL finish a clean shutdown checkpoint
+    shm_size: 256mb
+
+  migrate:
+    build: ../backend
+    image: stayhail-api:latest
+    command: ["node", "dist/cli/migrate.js"]
+    environment:
+      MIGRATION_DATABASE_URL: postgres://stayhail_owner:${DB_OWNER_PASSWORD}@postgres:5432/${DB_NAME:-stayhail}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+    restart: "no"
+
+  api:
+    image: stayhail-api:latest
+    restart: unless-stopped
+    init: true                 # tini as PID 1: forwards SIGTERM to Node and reaps FFmpeg children
+    stop_grace_period: 20s     # SHUTDOWN_GRACE_SECONDS (8 s) + finishing a Reel job; Docker default is 10 s
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    healthcheck:
+      # /health also queries PostgreSQL, so "healthy" means the API can serve requests.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 4000
+      TRUST_PROXY: "true"
+      LOG_LEVEL: info
+      DATABASE_URL: postgres://stayhail_app:${DB_APP_PASSWORD}@postgres:5432/${DB_NAME:-stayhail}
+      DATABASE_POOL_MAX: 15
+      PUBLIC_API_URL: https://${API_DOMAIN:?set in deploy/.env}
+      CORS_ORIGINS: https://${ADMIN_DOMAIN:?set in deploy/.env}${EXTRA_CORS_ORIGINS:-}
+      JWT_SECRET: ${JWT_SECRET:?set in deploy/.env}
+      OTP_SECRET: ${OTP_SECRET:?set in deploy/.env}
+      STORAGE_DIR: /data/storage
+      MAX_UPLOAD_BYTES: 10485760
+      # Reels: files under /data/storage/reels (same volume => covered by the backup service)
+      FFMPEG_PATH: /usr/bin/ffmpeg
+      FFPROBE_PATH: /usr/bin/ffprobe
+      REELS_MAX_FILE_SIZE_MB: ${REELS_MAX_FILE_SIZE_MB:-30}
+      REELS_MIN_DURATION_SECONDS: ${REELS_MIN_DURATION_SECONDS:-5}
+      REELS_MAX_DURATION_SECONDS: ${REELS_MAX_DURATION_SECONDS:-10}
+      REELS_MAX_WIDTH: ${REELS_MAX_WIDTH:-1080}
+      REELS_MAX_HEIGHT: ${REELS_MAX_HEIGHT:-1920}
+      REELS_VIDEO_MAX_BITRATE_KBPS: ${REELS_VIDEO_MAX_BITRATE_KBPS:-2500}
+      REELS_FFMPEG_THREADS: ${REELS_FFMPEG_THREADS:-2}
+      REELS_MAX_PROCESSING_CONCURRENCY: ${REELS_MAX_PROCESSING_CONCURRENCY:-1}
+      REELS_MAX_STORAGE_GB: ${REELS_MAX_STORAGE_GB:-20}
+      REELS_MIN_FREE_DISK_MB: ${REELS_MIN_FREE_DISK_MB:-2048}
+      REELS_UPLOADS_PER_HOUR: ${REELS_UPLOADS_PER_HOUR:-10}
+      REELS_UPLOAD_ATTEMPTS_PER_HOUR: ${REELS_UPLOAD_ATTEMPTS_PER_HOUR:-30}
+      LIVE_MAX_STREAMS_PER_USER: ${LIVE_MAX_STREAMS_PER_USER:-10}
+      LIVE_HEARTBEAT_SECONDS: ${LIVE_HEARTBEAT_SECONDS:-25}
+      SHUTDOWN_GRACE_SECONDS: ${SHUTDOWN_GRACE_SECONDS:-8}
+      MAIL_TRANSPORT: smtp
+      MAIL_FROM: ${MAIL_FROM:?set in deploy/.env}
+      SMTP_HOST: ${SMTP_HOST:?set in deploy/.env}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-true}
+      SMTP_TIMEOUT_SECONDS: ${SMTP_TIMEOUT_SECONDS:-15}
+    volumes:
+      - storage:/data/storage
+    networks: [internal, web]
+    logging: &logging
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  admin:
+    build:
+      context: ../admin
+      args:
+        NEXT_PUBLIC_API_URL: https://${API_DOMAIN}
+    image: stayhail-admin:latest
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [web]
+    logging: *logging
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      API_DOMAIN: ${API_DOMAIN}
+      ADMIN_DOMAIN: ${ADMIN_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    # Caddy starts once both upstreams answer their health checks (no 502s right after `up`).
+    # Later restarts of api/admin are covered by lb_try_duration and handle_errors in the Caddyfile.
+    depends_on:
+      api: { condition: service_healthy }
+      admin: { condition: service_healthy }
+    networks: [web]
+    logging: *logging
+
+  backup:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_SUPERUSER_PASSWORD}
+      DB_NAME: ${DB_NAME:-stayhail}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-2}
+      BACKUP_GID: ${BACKUP_GID:-1000}                   # group that may read backups (the deploy user)
+      BACKUP_KEEP_MIN: ${BACKUP_KEEP_MIN:-7}             # never delete below this many backup sets
+      BACKUP_VERIFY_WEEKDAY: ${BACKUP_VERIFY_WEEKDAY:-7} # weekly restore test (1=Mon … 7=Sun)
+    volumes:
+      - ./scripts/backup-loop.sh:/scripts/backup-loop.sh:ro
+      - ./scripts/verify-backup.sh:/scripts/verify-backup.sh:ro
+      - ${BACKUP_DIR:-/opt/stayhail/backups}:/backups
+      - storage:/storage:ro
+    entrypoint: ["/bin/sh", "/scripts/backup-loop.sh"]
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [internal]
+    logging: *logging
+
+volumes:
+  pgdata:
+  storage:
+  caddy_data:
+  caddy_config:
+
+networks:
+  internal:
+    internal: true   # no route to the internet; nothing here is published
+  web:

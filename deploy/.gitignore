@@ -1,0 +1,4 @@
+# Production secrets live in deploy/.env on the server: never commit them.
+.env
+.env.*
+!.env.example

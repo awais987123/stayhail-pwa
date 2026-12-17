@@ -1,0 +1,67 @@
+# Caddy obtains and renews Let's Encrypt certificates automatically.
+{
+	email {$ACME_EMAIL}
+}
+
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		-Server
+	}
+}
+
+{$API_DOMAIN} {
+	import security
+	# Reel uploads (REELS_MAX_FILE_SIZE_MB, default 30) get a larger limit; everything else stays at 12 MB.
+	@reelUpload path /v1/host/reels
+	request_body @reelUpload {
+		max_size 40MB
+	}
+	@otherRequests not path /v1/host/reels
+	request_body @otherRequests {
+		max_size 12MB
+	}
+	# Reel playback (/v1/reels/*/video) is proxied as-is: Range requests and 206 responses pass through.
+	# Live notifications (/v1/notifications/stream, Server-Sent Events) are flushed immediately.
+	reverse_proxy api:4000 {
+		# During an API restart, hold new requests for up to 10 s instead of failing at once.
+		lb_try_duration 10s
+		lb_try_interval 250ms
+	}
+	# Still unavailable: a JSON error the apps already understand (they retry), not a bare 502.
+	handle_errors 502 503 504 {
+		# Error responses do not inherit the site's headers.
+		import security
+		header Content-Type "application/json; charset=utf-8"
+		header Retry-After "10"
+		respond `{"error":{"code":"service_unavailable","message":"StayHail is restarting. Please try again in a few seconds."}}` 503
+	}
+	log {
+		output stdout
+		format json
+	}
+}
+
+{$ADMIN_DOMAIN} {
+	import security
+	header {
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+	reverse_proxy admin:3000 {
+		lb_try_duration 10s
+		lb_try_interval 250ms
+	}
+	handle_errors 502 503 504 {
+		# Error responses do not inherit the site's headers.
+		import security
+		header Retry-After "10"
+		respond "StayHail Admin is restarting. Please reload in a few seconds." 503
+	}
+	log {
+		output stdout
+		format json
+	}
+}

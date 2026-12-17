@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "StayHail",
+    "slug": "stayhail",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "pk.stayhail.app",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "Choose photos and short videos of your place to show travellers.",
+        "NSCameraUsageDescription": "Film a short video of your place for travellers."
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#F8F7F2",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "package": "pk.stayhail.app"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro",
+      "output": "single"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-status-bar",
+      "expo-font",
+      "expo-video",
+      "expo-image",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose photos and short videos of your place to show travellers."
+        }
+      ]
+    ],
+    "scheme": "stayhail",
+    "backgroundColor": "#F8F7F2",
+    "experiments": {
+      "typedRoutes": false,
+      "tsconfigPaths": true
+    }
+  }
+}
